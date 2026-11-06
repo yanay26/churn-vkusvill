@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.pytest_cache/
+.DS_Store
+catboost_info/
+*.egg-info/
+
+# данные, модели и результаты запусков не попадают в Git
+data/*
+models/*
+runs/*
+!data/.gitkeep
+!models/.gitkeep
+!runs/.gitkeep
+*.csv
+*.parquet
+*.xlsx
+*.db
+
+# справочники ИИ-ассистентов (ссылки на файлы окружения)
+.agents/
