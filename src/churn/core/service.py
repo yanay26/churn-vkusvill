@@ -1,10 +1,12 @@
 # Один запуск системы: проверка данных -> скоринг -> сводка -> сохранение -> запись в историю
+import joblib
 import pandas as pd
 from sqlalchemy.orm import Session
 
 from churn.config import resolve_path
-from churn.core.results import display_table, group_counts, reason_counts_high, to_csv_bytes, top_n
-from churn.core.scoring import score_orders
+from churn.core.results import (display_table, forecast_next_period, group_counts, monthly_churn,
+                                summary_cube, to_csv_bytes)
+from churn.core.scoring import default_cutoff, score_orders
 from churn.db import crud
 from churn.db.models import User
 from churn.domain.schema import validate_orders
@@ -16,20 +18,21 @@ def run_scoring(raw: pd.DataFrame, bundle: dict, cfg: dict, session: Session, us
     orders, report = validate_orders(raw, cfg)
 
     # Дату среза пользователь не выбирает: это день после последнего заказа в файле
-    scored = score_orders(orders, bundle, cfg)
+    cutoff = default_cutoff(orders)
+    scored = score_orders(orders, bundle, cfg, cutoff)
     if scored.empty:
         raise ValueError(f"В файле нет клиентов с заказами за последние {cfg['active_window_days']} дней")
 
-    cards = group_counts(scored)
-    counts = {g: v["clients"] for g, v in cards["groups"].items()}
+    counts = {g: v["clients"] for g, v in group_counts(scored)["groups"].items()}
 
-    # Сначала запись в историю (она даёт номер запуска), потом файл с полным списком
-    cutoff = orders["order_dt"].max().normalize() + pd.Timedelta(days=1)
+    # Сначала запись в историю (она даёт номер запуска), потом файлы с полным списком
     run = crud.add_run(session, user, file_name, cutoff, bundle["name"], counts)
     out_dir = resolve_path(cfg, "runs") / f"run_{run.id:05d}"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "scored.csv"
     path.write_bytes(to_csv_bytes(display_table(scored, cfg)))
+    # Тот же список в рабочем виде: из него сервер отдаёт таблицу страницами с фильтрами
+    joblib.dump(scored, out_dir / "scored.joblib")
     run.result_path = str(path)
 
     # Строка с итогами загрузки над карточками
@@ -41,11 +44,13 @@ def run_scoring(raw: pd.DataFrame, bundle: dict, cfg: dict, session: Session, us
         "dropped": report["rows_in"] - report["rows_out"],
     }
 
-    # На экран отдаём карточки, данные для графика и первые клиенты для таблицы
+    # На экран отдаём сводку (из неё считаются карточки, кольцо, признаки риска),
+    # прогноз на ближайший месяц и фактический отток по прошлым месяцам. Сам список клиентов не отдаём
     return {
         "run_id": run.id,
         "info": info,
-        "cards": cards,
-        "reasons": reason_counts_high(scored),
-        "top": display_table(top_n(scored, cfg["top_n_default"]), cfg),
+        "summary": summary_cube(scored),
+        "forecast": forecast_next_period(scored, cfg, cutoff),
+        "history": monthly_churn(orders, cfg, cutoff),
+        "actions": cfg["actions"],
     }

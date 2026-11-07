@@ -92,7 +92,7 @@ def main(argv=None) -> None:
         return
 
     if args.cmd == "synth":
-        df = generate_orders(n_clients=args.clients, seed=cfg["seed"])
+        df = generate_orders(n_clients=args.clients, seed=cfg["seed"], synth=cfg["synthetic"])      
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(args.out, index=False)
         print(f"Заказов: {len(df)}, клиентов: {df['client_id'].nunique()} -> {args.out}")

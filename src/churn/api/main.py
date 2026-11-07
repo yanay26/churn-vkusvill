@@ -4,10 +4,12 @@
 import json
 from datetime import datetime
 from functools import lru_cache
+from pathlib import Path
 
+import joblib
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
@@ -15,7 +17,7 @@ from churn import __version__
 from churn.api.deps import create_access_token, get_current_user, get_db
 from churn.config import load_config, resolve_path
 from churn.core.scoring import load_bundle
-from churn.core.results import model_quality
+from churn.core.results import display_table, filter_scored, model_quality, to_csv_bytes
 from churn.core.service import run_scoring
 from churn.db import crud
 from churn.db.models import Run, User
@@ -84,8 +86,8 @@ def create_run(
     except (SchemaError, ValueError) as e:
         raise HTTPException(422, str(e))
     db.commit()
-    return {"run_id": res["run_id"], "info": res["info"], "cards": res["cards"],
-            "reasons": records(res["reasons"]), "top": records(res["top"])}
+    return {"run_id": res["run_id"], "info": res["info"], "summary": records(res["summary"]),
+            "forecast": res["forecast"], "history": res["history"], "actions": res["actions"]}
 
 
 @app.get("/runs")
@@ -99,14 +101,67 @@ def runs_history(limit: int = 50, user: User = Depends(get_current_user), db: Se
     ]
 
 
-@app.get("/runs/{run_id}/download")
-def download(run_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Полный список запуска. Чужой запуск может скачать только админ
+def own_run(db: Session, run_id: int, user: User) -> Run:
+    # Запуск по номеру. Чужой запуск может открыть только админ
     run = db.get(Run, run_id)
     if run is None:
         raise HTTPException(404, "Запуск не найден")
     if user.role != "admin" and run.user_id != user.id:
         raise HTTPException(403, "Это запуск другого пользователя")
+    return run
+
+
+@lru_cache(maxsize=4)
+def load_scored(path: str) -> pd.DataFrame:
+    # Полный список клиентов запуска. Держим в памяти несколько последних запусков,
+    # чтобы листание страниц и фильтры не читали файл заново
+    return joblib.load(path)
+
+
+def run_scored(run: Run) -> pd.DataFrame:
+    path = Path(run.result_path).with_name("scored.joblib") if run.result_path else None
+    if path is None or not path.exists():
+        raise HTTPException(404, "Для этого запуска нет данных для просмотра, скачайте файл целиком")
+    return load_scored(str(path))
+
+
+@app.get("/runs/{run_id}/clients")
+def run_clients(
+    run_id: int,
+    client_type: str | None = None,
+    risk_group: str | None = None,
+    reason: str | None = None,
+    q: str | None = None,
+    page: int = 1,
+    page_size: int = 30,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Одна страница таблицы клиентов с учётом фильтров. total нужен, чтобы показать число страниц
+    run = own_run(db, run_id, user)
+    part = filter_scored(run_scored(run), client_type, risk_group, reason, q)
+    page = max(page, 1)
+    page_size = min(max(page_size, 1), 200)
+    rows = part.iloc[(page - 1) * page_size: page * page_size]
+    return {"total": len(part), "rows": records(display_table(rows, cfg))}
+
+
+@app.get("/runs/{run_id}/download")
+def download(
+    run_id: int,
+    client_type: str | None = None,
+    risk_group: str | None = None,
+    reason: str | None = None,
+    q: str | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # Список запуска. Без фильтров отдаём готовый файл, с фильтрами собираем выбранных клиентов
+    run = own_run(db, run_id, user)
+    if any([client_type, risk_group, reason, q]):
+        part = filter_scored(run_scored(run), client_type, risk_group, reason, q)
+        return Response(to_csv_bytes(display_table(part, cfg)), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="churn_run_{run.id}_selected.csv"'})
     if not run.result_path:
         raise HTTPException(404, "Файл результатов не сохранён")
     return FileResponse(run.result_path, media_type="text/csv", filename=f"churn_run_{run.id}.csv")

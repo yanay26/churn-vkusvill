@@ -1,8 +1,6 @@
-"""Генератор синтетических заказов той же схемы, что и выгрузка ВкусВилл.
-
-Нужен, чтобы разрабатывать и проверять систему без реальных данных.
-К реальным клиентам эти данные отношения не имеют.
-"""
+# Генератор синтетических заказов той же схемы, что и выгрузка ВкусВилл.
+# Нужен, чтобы разрабатывать и проверять систему без реальных данных.
+# К реальным клиентам эти данные отношения не имеют.
 from __future__ import annotations
 
 import numpy as np
@@ -11,26 +9,35 @@ import pandas as pd
 
 def generate_orders(
     n_clients: int = 4000,
-    days: int = 900,
-    start: str = "2023-10-01",
     churn_share: float = 0.45,
     seed: int = 42,
+    synth: dict | None = None,
 ) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
 
+    # период берём из настроек
+    start = pd.Timestamp(synth["start"])
+    days = (pd.Timestamp(synth["end"]) - start).days + 1
+
     # у каждого клиента своя частота заказов (в месяц) и день первого заказа
     base = np.clip(rng.lognormal(np.log(2.5), 0.6, n_clients), 0.3, 15)
-    first_day = rng.integers(0, days // 2, n_clients)
+    first_day = rng.integers(0, int(days * synth["new_clients_until"]), n_clients)
     will_churn = rng.random(n_clients) < churn_share
     churn_day = np.where(will_churn, first_day + rng.integers(60, days, n_clients), 10**6)
 
-    # сезонность: пик в конце декабря, летний спад, предновогодний всплеск
+    # сезонность: зимой заказов больше, летом меньше
     d = np.arange(days)
-    dates = pd.Timestamp(start) + pd.to_timedelta(d, unit="D")
+    dates = start + pd.to_timedelta(d, unit="D")
     doy = dates.dayofyear.to_numpy()
-    season = 1 + 0.25 * np.cos(2 * np.pi * (doy - 355) / 365)
-    season = season - 0.10 * np.exp(-((doy - 200) ** 2) / (2 * 25**2))
-    season = season + 0.30 * np.exp(-((doy - 365) ** 2) / (2 * 4**2))
+    season = 1 + synth["winter_amp"] * np.cos(2 * np.pi * (doy - 355) / 365)
+    season = season - synth["summer_dip"] * np.exp(-((doy - 200) ** 2) / (2 * 25**2))
+
+    # праздники: в окне перед датой и в сам день заказов больше или меньше
+    month_day = dates.strftime("%m-%d").to_numpy()
+    for ef in synth["holiday_effects"]:
+        holiday = pd.Timestamp(f"2000-{ef['date']}")
+        window = [(holiday - pd.Timedelta(days=k)).strftime("%m-%d") for k in range(ef["before"] + 1)]
+        season = np.where(np.isin(month_day, window), season * ef["factor"], season)
 
     # ожидаемое число заказов клиента в каждый день; перед уходом активность затухает
     rate = base[:, None] / 30 * season[None, :]
