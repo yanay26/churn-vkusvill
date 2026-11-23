@@ -10,7 +10,7 @@ from pathlib import Path
 import pandas as pd
 
 from churn.config import load_config, resolve_path
-from churn.core.results import summarize, to_csv_bytes
+from churn.core.results import display_table, summarize, to_csv_bytes
 from churn.core.scoring import load_bundle, score_orders
 from churn.core.train import train_and_compare
 from churn.db import crud
@@ -21,7 +21,7 @@ from churn.domain.schema import SchemaError, read_table, validate_orders
 from churn.domain.synthetic import generate_orders
 
 
-# Команды для работы с пользователями. 
+# Команды для работы с пользователями
 def _user_commands(args) -> None:
     with session_scope() as session:
         if args.cmd == "create-user":
@@ -92,7 +92,7 @@ def main(argv=None) -> None:
         return
 
     if args.cmd == "synth":
-        df = generate_orders(n_clients=args.clients, seed=cfg["seed"], synth=cfg["synthetic"])      
+        df = generate_orders(n_clients=args.clients, seed=cfg["seed"], synth=cfg["synthetic"])
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(args.out, index=False)
         print(f"Заказов: {len(df)}, клиентов: {df['client_id'].nunique()} -> {args.out}")
@@ -135,7 +135,7 @@ def main(argv=None) -> None:
         bundle = load_bundle(resolve_path(cfg, "models") / "model.joblib")
         scored = score_orders(orders, bundle, cfg, cutoff=args.cutoff)
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_bytes(to_csv_bytes(scored))
+        Path(args.out).write_bytes(to_csv_bytes(display_table(scored, cfg)))
         print(f"Модель: {bundle['name']}")
         print(summarize(scored))
         print(f"Полный список -> {args.out}")

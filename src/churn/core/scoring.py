@@ -10,13 +10,6 @@ import pandas as pd
 from churn.domain.features import build_features
 
 RISK_ORDER = ["высокий", "средний", "низкий"]
-TYPE_ORDER = ["новый", "ценный", "обычный"]
-
-# Колонки признаков, которые нужны для таблицы и для определения причины
-SHOW_COLUMNS = [
-    "days_since_last", "n_orders_recent", "n_orders_prev", "avg_check_recent",
-    "avg_check_prev", "recency_ratio", "orders_change", "check_change", "tenure_days", "mean_gap_days",
-]
 
 
 def load_bundle(path) -> dict:
@@ -67,22 +60,20 @@ def assign_client_type(df: pd.DataFrame, cfg: dict) -> pd.Series:
 
 
 def score_orders(orders: pd.DataFrame, bundle: dict, cfg: dict, cutoff=None) -> pd.DataFrame:
-    # Таблица активных клиентов, сверху самые рискованные
+    # Таблица активных клиентов, сверху самые рискованные.
+    # Признаки модели сохраняем в таблице: по ним потом объясняем риск каждого клиента
     cutoff = pd.Timestamp(cutoff) if cutoff is not None else default_cutoff(orders)
     feats = build_features(orders, cutoff, cfg)
-    columns = ["client_id", "churn_proba", "risk_group", "reason", "client_type", "days_since_last",
-               "n_orders_recent", "n_orders_prev", "avg_check_recent", "sum_recent"]
+    columns = ["client_id", "churn_proba", "risk_group", "reason", "client_type", "sum_recent"] + list(bundle["features"])
     if feats.empty:
         return pd.DataFrame(columns=columns)
 
     proba = pd.Series(bundle["model"].predict_proba(feats[bundle["features"]])[:, 1], index=feats.index)
-    res = feats[SHOW_COLUMNS].copy()
+    res = feats[bundle["features"]].copy()
     res.insert(0, "churn_proba", proba.round(4))
     res.insert(1, "risk_group", assign_risk(proba, cfg))
     res.insert(2, "reason", assign_reason(feats, cfg))
     res.insert(3, "client_type", assign_client_type(feats, cfg))
-    res["days_since_last"] = res["days_since_last"].round().astype(int)
-    res["avg_check_recent"] = res["avg_check_recent"].round(0)
     res["sum_recent"] = (feats["n_orders_recent"] * feats["avg_check_recent"]).round(0)
     res = res.sort_values("churn_proba", ascending=False).reset_index()
     return res[columns]

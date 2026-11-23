@@ -12,6 +12,7 @@ from catboost import CatBoostClassifier
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.frozen import FrozenEstimator
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
 from sklearn.pipeline import make_pipeline
@@ -71,14 +72,6 @@ def _models(cfg: dict) -> dict:
     }
 
 
-def recall_at_top(y, p, share: float = 0.10) -> float:
-    # Какую долю ушедших поймаем, если возьмём топ-share клиентов по вероятности оттока
-    y = np.asarray(y)
-    k = max(1, int(len(y) * share))
-    top = np.argsort(-np.asarray(p))[:k]
-    return float(y[top].sum() / max(y.sum(), 1))
-
-
 def best_f1_threshold(y, p) -> float:
     # Порог вероятности, при котором F1 самый высокий (подбираем на валидации)
     grid = np.unique(np.quantile(p, np.linspace(0.05, 0.95, 91)))
@@ -95,9 +88,59 @@ def evaluate(y, p, threshold: float) -> dict:
         "precision": float(precision_score(y, pred, zero_division=0)),
         "recall": float(recall_score(y, pred, zero_division=0)),
         "f1": float(f1_score(y, pred, zero_division=0)),
-        "recall_top10": recall_at_top(y, p, 0.10),
         "churn_rate": float(np.mean(y)),
     }
+
+
+def shap_explainer(model):
+    # Объяснитель SHAP для деревьев: показывает, насколько каждый признак сдвинул ответ модели
+    import shap
+    return shap.TreeExplainer(model)
+
+
+def shap_values(explainer, X: pd.DataFrame) -> np.ndarray:
+    # Вклады признаков в ответ модели по классу «уйдёт»: массив «клиенты x признаки».
+    # Разные версии shap отдают ответ в разной форме, приводим к одной
+    values = explainer.shap_values(X)
+    if isinstance(values, list):
+        values = values[-1]
+    values = np.asarray(values)
+    if values.ndim == 3:
+        values = values[:, :, -1]
+    if values.shape != X.shape:
+        raise ValueError("SHAP вернул неожиданную форму ответа")
+    return values
+
+
+def feature_importance(model, name: str, X: pd.DataFrame, y, seed: int, log=print) -> dict:
+    # Какие признаки сильнее всего влияют на прогноз. Для деревьев считаем SHAP (средний вклад признака
+    # в ответ модели) и сохраняем точки для графика beeswarm. Для остальных моделей или при ошибке
+    # берём перестановочную важность, тогда beeswarm не рисуем
+    sample = X.sample(min(len(X), 2000), random_state=seed)
+    beeswarm = []
+    try:
+        if name not in ("RandomForest", "CatBoost"):
+            raise ValueError("SHAP считаем только для деревьев")
+        values = shap_values(shap_explainer(model), sample)
+        importance, method = np.abs(values).mean(axis=0), "SHAP"
+        # Для beeswarm берём шесть главных признаков и 200 клиентов. Значение признака храним
+        # как место среди остальных клиентов (от 0 до 1), так его проще красить от синего к красному
+        top = np.argsort(-importance)[:6]
+        picked = np.random.default_rng(seed).choice(len(sample), min(200, len(sample)), replace=False)
+        for j in top:
+            rank = sample.iloc[:, j].rank(pct=True).to_numpy()
+            points = [[round(float(values[i, j]), 4), round(float(rank[i]), 3)] for i in picked]
+            beeswarm.append({"feature": X.columns[j], "points": points})
+    except Exception as e:
+        log(f"SHAP не использован ({e}), считаем перестановочную важность")
+        idx = sample.index
+        result = permutation_importance(model, sample, pd.Series(y, index=X.index).loc[idx],
+                                        scoring="average_precision", n_repeats=3, random_state=seed)
+        importance, method = np.clip(result.importances_mean, 0, None), "перестановка признаков"
+    total = float(importance.sum()) or 1.0
+    items = [{"feature": f, "share": float(v) / total} for f, v in zip(X.columns, importance)]
+    items.sort(key=lambda r: r["share"], reverse=True)
+    return {"method": method, "items": items, "beeswarm": beeswarm}
 
 
 def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) -> dict:
@@ -135,15 +178,23 @@ def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) 
     # Калибровка: замораживаем обученную модель и на валидации учим пересчёт оценок в вероятности
     calibrated = CalibratedClassifierCV(FrozenEstimator(model), method=cfg["calibration"]["method"])
     calibrated.fit(X["val"], y["val"])
-    p_val_cal = calibrated.predict_proba(X["val"])[:, 1]
     p_test_cal = calibrated.predict_proba(X["test"])[:, 1]
-    # Порог F1 подбираем заново: после калибровки шкала вероятностей другая
-    thr = best_f1_threshold(y["val"], p_val_cal)
-
     # Проверка калибровки: средняя вероятность должна быть близка к фактической доле оттока
     p_test_raw = model.predict_proba(X["test"])[:, 1]
     log(f"доля оттока на тесте: {y['test'].mean():.1%}")
     log(f"средняя вероятность до калибровки: {p_test_raw.mean():.1%}, после: {p_test_cal.mean():.1%}")
+
+    # Рабочая модель для прогноза: калибровку переучиваем на валидации и тесте вместе,
+    # потому что тест ближе к «сегодня». Метрики на тесте считались до этого шага, поэтому остаются честными
+    X_known = pd.concat([X["val"], X["test"]])
+    y_known = np.concatenate([y["val"], y["test"]])
+    final = CalibratedClassifierCV(FrozenEstimator(model), method=cfg["calibration"]["method"])
+    final.fit(X_known, y_known)
+
+    # Важность признаков считаем на тестовых данных
+    importance = feature_importance(model, best_name, X["test"], y["test"], cfg["seed"], log)
+    log(f"важность признаков ({importance['method']}): "
+        + ", ".join(f"{r['feature']} {r['share']:.0%}" for r in importance["items"][:3]))
 
     # Метрики на тесте при пороге «средний риск» из конфига, их увидит аналитик
     zone = evaluate(y["test"], p_test_cal, cfg["risk"]["medium_threshold"])
@@ -157,14 +208,14 @@ def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) 
         "best": best_name,
         "split": {k: [str(c.date()) for c in v] for k, v in split.items()},
         "bundle": {
-            "model": calibrated,
+            "model": final,          # модель с калибровкой: даёт вероятности оттока
+            "base": model,           # та же модель без калибровки: нужна для SHAP по клиенту
             "name": best_name,
             "features": FEATURE_COLUMNS,
-            "threshold": thr,
-            "metrics": table.loc[0].to_dict(),
             "y_test": y["test"],
             "p_test": p_test_cal,
             "trained_at": datetime.now().isoformat(timespec="seconds"),
+            "importance": importance,
         },
     }
     # Сохраняем модель и отчёты в папку models/

@@ -1,11 +1,13 @@
 # Один запуск системы: проверка данных -> скоринг -> сводка -> сохранение -> запись в историю
+import json
+
 import joblib
 import pandas as pd
 from sqlalchemy.orm import Session
 
 from churn.config import resolve_path
 from churn.core.results import (display_table, forecast_next_period, group_counts, monthly_churn,
-                                summary_cube, to_csv_bytes)
+                                summary_cube, to_csv_bytes, to_records)
 from churn.core.scoring import default_cutoff, score_orders
 from churn.db import crud
 from churn.db.models import User
@@ -25,32 +27,31 @@ def run_scoring(raw: pd.DataFrame, bundle: dict, cfg: dict, session: Session, us
 
     counts = {g: v["clients"] for g, v in group_counts(scored)["groups"].items()}
 
-    # Сначала запись в историю (она даёт номер запуска), потом файлы с полным списком
+    # Сначала запись в историю (она даёт номер запуска), потом файлы запуска
     run = crud.add_run(session, user, file_name, cutoff, bundle["name"], counts)
     out_dir = resolve_path(cfg, "runs") / f"run_{run.id:05d}"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "scored.csv"
     path.write_bytes(to_csv_bytes(display_table(scored, cfg)))
-    # Тот же список в рабочем виде: из него сервер отдаёт таблицу страницами с фильтрами
+    # Тот же список в рабочем виде: из него сервер отдаёт таблицу страницами и объясняет риск клиента
     joblib.dump(scored, out_dir / "scored.joblib")
     run.result_path = str(path)
 
-    # Строка с итогами загрузки над карточками
-    info = {
-        "orders": report["rows_out"],
-        "clients": report["clients"],
-        "date_min": pd.Timestamp(report["date_min"]).strftime("%d.%m.%Y"),
-        "date_max": pd.Timestamp(report["date_max"]).strftime("%d.%m.%Y"),
-        "dropped": report["rows_in"] - report["rows_out"],
-    }
-
-    # На экран отдаём сводку (из неё считаются карточки, кольцо, признаки риска),
+    # Что показываем на экране: итоги загрузки, сводка (из неё считаются карточки и признаки риска),
     # прогноз на ближайший месяц и фактический отток по прошлым месяцам. Сам список клиентов не отдаём
-    return {
+    payload = {
         "run_id": run.id,
-        "info": info,
-        "summary": summary_cube(scored),
+        "info": {
+            "orders": report["rows_out"],
+            "clients": report["clients"],
+            "date_min": pd.Timestamp(report["date_min"]).strftime("%d.%m.%Y"),
+            "date_max": pd.Timestamp(report["date_max"]).strftime("%d.%m.%Y"),
+            "dropped": report["rows_in"] - report["rows_out"],
+        },
+        "summary": to_records(summary_cube(scored, cfg)),
         "forecast": forecast_next_period(scored, cfg, cutoff),
         "history": monthly_churn(orders, cfg, cutoff),
-        "actions": cfg["actions"],
     }
+    # Копия в папке запуска: по ней запуск можно открыть из истории без повторной загрузки файла
+    (out_dir / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return payload

@@ -17,7 +17,7 @@ from churn import __version__
 from churn.api.deps import create_access_token, get_current_user, get_db
 from churn.config import load_config, resolve_path
 from churn.core.scoring import load_bundle
-from churn.core.results import display_table, filter_scored, model_quality, to_csv_bytes
+from churn.core.results import display_table, explain_client, filter_scored, model_quality, to_csv_bytes, to_records
 from churn.core.service import run_scoring
 from churn.db import crud
 from churn.db.models import Run, User
@@ -35,11 +35,6 @@ def get_bundle() -> dict:
     if not path.exists():
         raise HTTPException(503, "Модель не обучена. Выполните: python -m churn.cli train --data <файл>")
     return load_bundle(path)
-
-
-def records(df: pd.DataFrame) -> list:
-    # Таблица в список словарей, чтобы её можно было отдать как JSON
-    return json.loads(df.to_json(orient="records", force_ascii=False))
 
 
 @app.get("/health")
@@ -64,7 +59,7 @@ def me(user: User = Depends(get_current_user)):
 
 @app.get("/model")
 def model_info(user: User = Depends(get_current_user)):
-    # Сведения о модели для вкладки «О модели»
+    # Сведения для страницы «О модели»
     bundle = get_bundle()
     if "p_test" not in bundle:
         raise HTTPException(503, "Модель обучена по старой схеме. Выполните: python -m churn.cli train --data <файл>")
@@ -86,8 +81,7 @@ def create_run(
     except (SchemaError, ValueError) as e:
         raise HTTPException(422, str(e))
     db.commit()
-    return {"run_id": res["run_id"], "info": res["info"], "summary": records(res["summary"]),
-            "forecast": res["forecast"], "history": res["history"], "actions": res["actions"]}
+    return res
 
 
 @app.get("/runs")
@@ -125,6 +119,36 @@ def run_scored(run: Run) -> pd.DataFrame:
     return load_scored(str(path))
 
 
+@app.get("/runs/{run_id}")
+def run_result(run_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    # Сохранённый результат запуска: так запуск открывается из истории без повторной загрузки файла
+    run = own_run(db, run_id, user)
+    path = Path(run.result_path).with_name("result.json") if run.result_path else None
+    if path is None or not path.exists():
+        raise HTTPException(404, "Этот запуск сделан в старой версии, открыть его нельзя. Файл можно скачать")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@app.get("/runs/{run_id}/clients/{client_id}/explain")
+def run_explain(run_id: int, client_id: str, user: User = Depends(get_current_user),
+                db: Session = Depends(get_db)):
+    # Вклад признаков в риск одного клиента (waterfall)
+    scored = run_scored(own_run(db, run_id, user))
+    client = scored[scored["client_id"].astype(str) == client_id]
+    if client.empty:
+        raise HTTPException(404, "Клиент не найден в этом запуске")
+    try:
+        data = explain_client(get_bundle(), client, float(scored["churn_proba"].mean()))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    # Рекомендация для клиента: для низкого риска действие не нужно
+    row = client.iloc[0]
+    data["risk_group"] = row["risk_group"]
+    data["reason"] = row["reason"]
+    data["action"] = None if row["risk_group"] == "низкий" else cfg["actions"].get(row["reason"])
+    return data
+
+
 @app.get("/runs/{run_id}/clients")
 def run_clients(
     run_id: int,
@@ -143,7 +167,7 @@ def run_clients(
     page = max(page, 1)
     page_size = min(max(page_size, 1), 200)
     rows = part.iloc[(page - 1) * page_size: page * page_size]
-    return {"total": len(part), "rows": records(display_table(rows, cfg))}
+    return {"total": len(part), "rows": to_records(display_table(rows, cfg))}
 
 
 @app.get("/runs/{run_id}/download")
