@@ -5,17 +5,21 @@ import json
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
 import joblib
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from churn import __version__
-from churn.api.deps import create_access_token, get_current_user, get_db
-from churn.config import load_config, resolve_path
+from churn.api.deps import create_access_token, get_current_user, get_db, require_roles
+from churn.config import ROOT, load_config, resolve_path
+from churn.core.recommend import recommend, rule_action
 from churn.core.scoring import load_bundle
 from churn.core.results import display_table, explain_client, filter_scored, model_quality, to_csv_bytes, to_records
 from churn.core.service import run_scoring
@@ -25,6 +29,10 @@ from churn.domain.schema import SchemaError, read_table
 
 app = FastAPI(title="Прогноз оттока клиентов", version=__version__)
 cfg = load_config()
+
+# Кто что может делать: менеджер только смотрит опубликованные запуски
+analyst_or_admin = require_roles("analyst", "admin")
+admin_only = require_roles("admin")
 
 
 @lru_cache
@@ -58,10 +66,10 @@ def me(user: User = Depends(get_current_user)):
 
 
 @app.get("/model")
-def model_info(user: User = Depends(get_current_user)):
+def model_info(user: User = Depends(analyst_or_admin)):
     # Сведения для страницы «О модели»
     bundle = get_bundle()
-    if "p_test" not in bundle:
+    if "compare" not in bundle:
         raise HTTPException(503, "Модель обучена по старой схеме. Выполните: python -m churn.cli train --data <файл>")
     trained = datetime.fromisoformat(bundle["trained_at"]).strftime("%d.%m.%Y %H:%M")
     return {"name": bundle["name"], "trained_at": trained, **model_quality(bundle, cfg)}
@@ -70,7 +78,7 @@ def model_info(user: User = Depends(get_current_user)):
 @app.post("/runs")
 def create_run(
     file: UploadFile = File(...),
-    user: User = Depends(get_current_user),
+    user: User = Depends(analyst_or_admin),
     db: Session = Depends(get_db),
 ):
     # Новый расчёт: читаем файл, считаем риск, сохраняем результат и запись в историю
@@ -84,24 +92,44 @@ def create_run(
     return res
 
 
+def fmt_time(dt) -> Optional[str]:
+    return dt.strftime("%d.%m.%Y %H:%M") if dt else None
+
+
+@lru_cache(maxsize=256)
+def expected_churn(path: str) -> Optional[float]:
+    # Ожидаемый отток запуска: сумма вероятностей из сохранённой сводки. В базе её нет, берём из result.json
+    f = Path(path).with_name("result.json") if path else None
+    if f is None or not f.exists():
+        return None
+    return round(sum(r["proba_sum"] for r in json.loads(f.read_text(encoding="utf-8"))["summary"]), 1)
+
+
+def run_row(r: Run, user: User) -> dict:
+    # Строка истории запусков. Данные о публикации лежат в отдельной таблице publications
+    pub = r.publication
+    return {"id": r.id, "expected_churn": expected_churn(r.result_path),
+            "created_at": r.created_at.isoformat(timespec="seconds"), "username": r.user.username,
+            "file_name": r.file_name, "cutoff": r.cutoff, "model_name": r.model_name,
+            "n_clients": r.n_clients, "n_high": r.n_high, "n_medium": r.n_medium, "n_low": r.n_low,
+            "published": r.published, "published_at": fmt_time(pub.published_at) if pub else None,
+            "published_by": pub.user.username if pub else None,
+            "can_publish": crud.can_publish(user, r)}
+
+
 @app.get("/runs")
 def runs_history(limit: int = 50, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # История запусков: аналитик видит свои, админ все (фильтр в crud.list_runs)
-    return [
-        {"id": r.id, "created_at": r.created_at.isoformat(timespec="seconds"), "username": r.user.username,
-         "file_name": r.file_name, "cutoff": r.cutoff, "model_name": r.model_name,
-         "n_clients": r.n_clients, "n_high": r.n_high, "n_medium": r.n_medium, "n_low": r.n_low}
-        for r in crud.list_runs(db, user, limit)
-    ]
+    # История запусков: админ видит все, аналитик свои, менеджер опубликованные (фильтр в crud.list_runs)
+    return [run_row(r, user) for r in crud.list_runs(db, user, limit)]
 
 
 def own_run(db: Session, run_id: int, user: User) -> Run:
-    # Запуск по номеру. Чужой запуск может открыть только админ
+    # Запуск по номеру. Админ открывает любой, аналитик свой, менеджер только опубликованный
     run = db.get(Run, run_id)
     if run is None:
         raise HTTPException(404, "Запуск не найден")
-    if user.role != "admin" and run.user_id != user.id:
-        raise HTTPException(403, "Это запуск другого пользователя")
+    if not crud.can_view(user, run):
+        raise HTTPException(403, "Нет доступа к этому запуску")
     return run
 
 
@@ -126,7 +154,29 @@ def run_result(run_id: int, user: User = Depends(get_current_user), db: Session 
     path = Path(run.result_path).with_name("result.json") if run.result_path else None
     if path is None or not path.exists():
         raise HTTPException(404, "Этот запуск сделан в старой версии, открыть его нельзя. Файл можно скачать")
-    return json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["meta"] = run_row(run, user)   # автор, дата, статус публикации
+    return payload
+
+
+def change_publication(db: Session, run_id: int, user: User, publish: bool) -> dict:
+    run = own_run(db, run_id, user)
+    try:
+        crud.set_published(db, user, run, publish)
+    except crud.AccessError as e:
+        raise HTTPException(403, str(e))
+    return run_row(run, user)
+
+
+@app.post("/runs/{run_id}/publish")
+def publish_run(run_id: int, user: User = Depends(analyst_or_admin), db: Session = Depends(get_db)):
+    # Открыть запуск менеджерам
+    return change_publication(db, run_id, user, True)
+
+
+@app.post("/runs/{run_id}/unpublish")
+def unpublish_run(run_id: int, user: User = Depends(analyst_or_admin), db: Session = Depends(get_db)):
+    return change_publication(db, run_id, user, False)
 
 
 @app.get("/runs/{run_id}/clients/{client_id}/explain")
@@ -145,8 +195,31 @@ def run_explain(run_id: int, client_id: str, user: User = Depends(get_current_us
     row = client.iloc[0]
     data["risk_group"] = row["risk_group"]
     data["reason"] = row["reason"]
-    data["action"] = None if row["risk_group"] == "низкий" else cfg["actions"].get(row["reason"])
+    data["action"] = None if row["risk_group"] == "низкий" else rule_action(row["reason"])
+    data["client_type"] = row["client_type"]
+    data["sum_recent"] = round(float(row["sum_recent"]))
+    data["window"] = cfg["active_window_days"]
+    data["llm"] = cfg["recommendations"]["provider"] == "gigachat"   # показывать ли кнопку рекомендаций от модели
     return data
+
+
+_recommendations: dict = {}   # уже полученные от модели рекомендации, чтобы не запрашивать повторно
+
+
+@app.post("/runs/{run_id}/clients/{client_id}/recommendation")
+def run_recommendation(run_id: int, client_id: str, user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    # Рекомендация по клиенту от языковой модели; если модель недоступна, возвращаются правила
+    key = (run_id, client_id)
+    if key in _recommendations:
+        return _recommendations[key]
+    data = run_explain(run_id, client_id, user, db)
+    scored = run_scored(own_run(db, run_id, user))
+    row = scored[scored["client_id"].astype(str) == client_id].iloc[0]
+    result = recommend(data, cfg, row=row)
+    if result["source"] == "llm":
+        _recommendations[key] = result
+    return result
 
 
 @app.get("/runs/{run_id}/clients")
@@ -189,3 +262,50 @@ def download(
     if not run.result_path:
         raise HTTPException(404, "Файл результатов не сохранён")
     return FileResponse(run.result_path, media_type="text/csv", filename=f"churn_run_{run.id}.csv")
+
+
+# Пользователи (только администратор)
+
+class NewUser(BaseModel):
+    username: str
+    password: str
+    role: str = "analyst"
+
+
+class UserChange(BaseModel):
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
+    password: Optional[str] = None
+
+
+def user_row(u: User) -> dict:
+    return {"id": u.id, "username": u.username, "role": u.role, "is_active": u.is_active,
+            "created_at": fmt_time(u.created_at)}
+
+
+@app.get("/users")
+def users_list(admin: User = Depends(admin_only), db: Session = Depends(get_db)):
+    return [user_row(u) for u in crud.list_users(db)]
+
+
+@app.post("/users")
+def users_add(data: NewUser, admin: User = Depends(admin_only), db: Session = Depends(get_db)):
+    try:
+        return user_row(crud.create_user(db, data.username, data.password, data.role))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.patch("/users/{user_id}")
+def users_change(user_id: int, data: UserChange, admin: User = Depends(admin_only), db: Session = Depends(get_db)):
+    user = crud.get_user_by_id(db, user_id)
+    if user is None:
+        raise HTTPException(404, "Пользователь не найден")
+    try:
+        return user_row(crud.update_user(db, admin, user, data.role, data.is_active, data.password))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
+# Интерфейс (папка web). Подключается последним, чтобы не перекрывать адреса API выше
+app.mount("/", StaticFiles(directory=ROOT / "web", html=True), name="web")

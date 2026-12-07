@@ -49,3 +49,12 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
     if user is None or not user.is_active:
         raise unauthorized
     return user
+
+
+def require_roles(*roles: str):
+    # Пускает только пользователей с указанными ролями, остальным ответ 403
+    def check(user: User = Depends(get_current_user)) -> User:
+        if user.role not in roles:
+            raise HTTPException(status_code=403, detail="Недостаточно прав для этого действия")
+        return user
+    return check

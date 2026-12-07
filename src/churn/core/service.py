@@ -6,8 +6,8 @@ import pandas as pd
 from sqlalchemy.orm import Session
 
 from churn.config import resolve_path
-from churn.core.results import (display_table, forecast_next_period, group_counts, monthly_churn,
-                                summary_cube, to_csv_bytes, to_records)
+from churn.core.results import (analysis, display_table, forecast_next_period, group_counts, importance_blocks,
+                                monthly_churn, summary_cube, to_csv_bytes, to_records)
 from churn.core.scoring import default_cutoff, score_orders
 from churn.db import crud
 from churn.db.models import User
@@ -27,8 +27,10 @@ def run_scoring(raw: pd.DataFrame, bundle: dict, cfg: dict, session: Session, us
 
     counts = {g: v["clients"] for g, v in group_counts(scored)["groups"].items()}
 
-    # Сначала запись в историю (она даёт номер запуска), потом файлы запуска
-    run = crud.add_run(session, user, file_name, cutoff, bundle["name"], counts)
+    # Сначала запись в историю (она даёт номер запуска), потом файлы запуска.
+    # Запуск привязывается к действующей модели из таблицы models
+    model = crud.register_model(session, bundle)
+    run = crud.add_run(session, user, model, file_name, cutoff, counts)
     out_dir = resolve_path(cfg, "runs") / f"run_{run.id:05d}"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "scored.csv"
@@ -51,6 +53,8 @@ def run_scoring(raw: pd.DataFrame, bundle: dict, cfg: dict, session: Session, us
         "summary": to_records(summary_cube(scored, cfg)),
         "forecast": forecast_next_period(scored, cfg, cutoff),
         "history": monthly_churn(orders, cfg, cutoff),
+        "importance": importance_blocks(bundle),
+        "analysis": analysis(scored),
     }
     # Копия в папке запуска: по ней запуск можно открыть из истории без повторной загрузки файла
     (out_dir / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")

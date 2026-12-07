@@ -1,4 +1,4 @@
-"""Признаки клиента на дату среза. Используются только заказы строго ДО даты среза."""
+# Признаки клиента на дату среза. Используются только заказы строго ДО даты среза
 from __future__ import annotations
 
 import numpy as np
@@ -40,16 +40,15 @@ def _days_to_next_holiday(cutoff: pd.Timestamp, holidays: list) -> int:
     return best
 
 
+# Одна строка на клиента (индекс client_id), колонки FEATURE_COLUMNS
+#
+# «Недавнее окно» = active_window_days до cutoff, «предыдущее» = такое же окно перед ним.
+# only_active: оставить клиентов, у которых был хотя бы один заказ в недавнем окне
 def build_features(orders: pd.DataFrame, cutoff, cfg: dict, only_active: bool = True) -> pd.DataFrame:
-    """Одна строка на клиента (индекс client_id), колонки FEATURE_COLUMNS.
-
-    «Недавнее окно» = active_window_days до cutoff, «предыдущее» = такое же окно перед ним.
-    only_active: оставить клиентов, у которых был хотя бы один заказ в недавнем окне.
-    """
     w = cfg["active_window_days"]
     cutoff = pd.Timestamp(cutoff)
 
-    # берём только состоявшиеся заказы и только ДО даты среза
+    # Берём только состоявшиеся заказы и только ДО даты среза
     ok = orders[orders["status"].isin(cfg["ok_statuses"]) & (orders["order_dt"] < cutoff)].copy()
     if ok.empty:
         return pd.DataFrame(columns=FEATURE_COLUMNS, index=pd.Index([], name="client_id"))
@@ -82,7 +81,7 @@ def build_features(orders: pd.DataFrame, cutoff, cfg: dict, only_active: bool = 
         }
     )
 
-    # интервалы между заказами одного клиента
+    # Интервалы между заказами одного клиента
     ok = ok.sort_values(["client_id", "order_dt"])
     gaps = ok.groupby("client_id")["order_dt"].diff().dt.total_seconds() / 86400
     gg = gaps.groupby(ok["client_id"])
@@ -103,13 +102,13 @@ def build_features(orders: pd.DataFrame, cutoff, cfg: dict, only_active: bool = 
     f["share_delivery_recent"] = (f["deliv_recent"] / n_rec).fillna(0.0)
     f["share_express_recent"] = (f["express_recent"] / n_rec).fillna(0.0)
 
-    # уровень активности по числу заказов в недавнем окне (пороги в config/default.yaml)
+    # Уровень активности по числу заказов в недавнем окне (пороги в config/default.yaml)
     lv = cfg["activity_levels"]
     f["activity_level"] = np.select(
         [f["n_orders_recent"] <= lv["low_max"], f["n_orders_recent"] <= lv["medium_max"]], [0, 1], default=2
     )
 
-    # сезонность: одинакова для всех клиентов на одну дату среза, различается между датами
+    # Сезонность: одинакова для всех клиентов на одну дату среза, различается между датами
     f["month_sin"] = np.sin(2 * np.pi * cutoff.month / 12)
     f["month_cos"] = np.cos(2 * np.pi * cutoff.month / 12)
     f["days_to_holiday"] = _days_to_next_holiday(cutoff, cfg["holidays"])

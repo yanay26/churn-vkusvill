@@ -1,6 +1,7 @@
 # Команды проекта (запуск: python -m churn.cli КОМАНДА)
 # Данные: synth, check, features, train, score
 # Пользователи: create-user, list-users, check-login
+# Модели в базе: list-models
 from __future__ import annotations
 
 import argparse
@@ -44,6 +45,12 @@ def _user_commands(args) -> None:
             for u in users:
                 print(f"{u.id}: {u.username}, роль {u.role}, {'активен' if u.is_active else 'отключён'}")
 
+        elif args.cmd == "list-models":
+            for m in crud.list_models(session):
+                mark = " (действующая)" if m.is_active else ""
+                pr = f"{m.pr_auc:.3f}" if m.pr_auc is not None else "нет"
+                print(f"{m.id}: {m.algorithm}, обучена {m.trained_at:%d.%m.%Y %H:%M}, PR-AUC {pr}{mark}")
+
         elif args.cmd == "check-login":
             password = getpass.getpass("Пароль: ")
             ok = crud.authenticate(session, args.username, password)
@@ -80,6 +87,8 @@ def main(argv=None) -> None:
 
     sub.add_parser("list-users", help="показать пользователей")
 
+    sub.add_parser("list-models", help="показать обученные модели из базы")
+
     lg = sub.add_parser("check-login", help="проверить логин и пароль")
     lg.add_argument("--username", required=True)
 
@@ -87,7 +96,7 @@ def main(argv=None) -> None:
     cfg = load_config()
 
     # Команды с пользователями выполняем сразу, остальным нужны данные
-    if args.cmd in ("create-user", "list-users", "check-login"):
+    if args.cmd in ("create-user", "list-users", "check-login", "list-models"):
         _user_commands(args)
         return
 
@@ -129,6 +138,10 @@ def main(argv=None) -> None:
         pd.set_option("display.width", 200)
         print(res["table"].round(3).set_index("model").T)
         print(f"\nЛучшая модель: {res['best']}. Сохранена в {out_dir}")
+        # Запись об обученной модели попадает в таблицу models и становится действующей
+        with session_scope() as session:
+            model = crud.register_model(session, res["bundle"])
+            print(f"В базе: модель №{model.id}, PR-AUC {model.pr_auc:.3f}, ROC-AUC {model.roc_auc:.3f}")
 
     elif args.cmd == "score":
         # Ручной расчёт без сервера. Результат пишется в файл --out

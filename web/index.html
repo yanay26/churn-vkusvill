@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Прогноз оттока клиентов</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Шапка: показывается после входа -->
+  <header id="topbar" class="topbar" hidden>
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="10" fill="#2DBE64"></rect><path d="M10 27 L17 19 L22 23 L30 13" stroke="#FFFFFF" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="30" cy="13" r="2.6" fill="#FFD508"></circle></svg>
+        <span>Прогноз оттока клиентов</span>
+      </div>
+      <nav class="nav" aria-label="Меню">
+        <a href="#main" data-page="main" data-roles="admin analyst">Главная</a>
+        <a href="#model" data-page="model" data-roles="admin analyst">О модели</a>
+        <a href="#history" data-page="history" data-roles="admin analyst manager">История</a>
+        <a href="#users" data-page="users" data-roles="admin">Пользователи</a>
+      </nav>
+      <div class="user">
+        <span id="username"></span><span id="userrole" class="badge no"></span>
+        <button type="button" id="logout" class="link-btn">Выйти</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="view"></main>
+
+  <script src="charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,14 +1,13 @@
-"""Определение оттока: целевая переменная на дату среза."""
+# Определение оттока: целевая переменная на дату среза
 from __future__ import annotations
 
 import pandas as pd
 
 
+# 1 = отток: у клиента нет состоявшихся заказов в [cutoff, cutoff + horizon_days)
+#
+# Смотрит ТОЛЬКО в будущее от cutoff. Признаки (features.py) смотрят только в прошлое
 def make_labels(orders: pd.DataFrame, cutoff, cfg: dict, client_ids) -> pd.Series:
-    """1 = отток: у клиента нет состоявшихся заказов в [cutoff, cutoff + horizon_days).
-
-    Смотрит ТОЛЬКО в будущее от cutoff. Признаки (features.py) смотрят только в прошлое.
-    """
     cutoff = pd.Timestamp(cutoff)
     end = cutoff + pd.Timedelta(days=cfg["horizon_days"])
     ok = orders["status"].isin(cfg["ok_statuses"])

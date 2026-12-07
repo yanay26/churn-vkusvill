@@ -19,6 +19,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from churn.domain.features import FEATURE_COLUMNS, build_features
+from churn.core.scoring import PROBA_MAX, PROBA_MIN
 from churn.domain.labels import make_labels
 
 
@@ -123,9 +124,9 @@ def feature_importance(model, name: str, X: pd.DataFrame, y, seed: int, log=prin
             raise ValueError("SHAP считаем только для деревьев")
         values = shap_values(shap_explainer(model), sample)
         importance, method = np.abs(values).mean(axis=0), "SHAP"
-        # Для beeswarm берём шесть главных признаков и 200 клиентов. Значение признака храним
+        # Для beeswarm берём десять главных признаков и 200 клиентов. Значение признака храним
         # как место среди остальных клиентов (от 0 до 1), так его проще красить от синего к красному
-        top = np.argsort(-importance)[:6]
+        top = np.argsort(-importance)[:10]
         picked = np.random.default_rng(seed).choice(len(sample), min(200, len(sample)), replace=False)
         for j in top:
             rank = sample.iloc[:, j].rank(pct=True).to_numpy()
@@ -156,7 +157,7 @@ def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) 
     y = {k: v["churn"].to_numpy() for k, v in data.items()}
 
     # Обучаем каждую модель и считаем метрики на валидации и на тесте
-    rows, fitted = [], {}
+    rows, fitted, compare = [], {}, {}
     for name, model in _models(cfg).items():
         log(f"обучение: {name}")
         model.fit(X["train"], y["train"])
@@ -169,6 +170,8 @@ def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) 
                      **{f"val_{k}": v for k, v in val_m.items()},
                      **{f"test_{k}": v for k, v in test_m.items()}})
         fitted[name] = (model, thr)
+        # Прогнозы на тесте сохраняем, чтобы вкладка «О модели» сравнивала все три модели без переобучения
+        compare[name] = {"p": p_test.astype("float32"), "thr": thr}
 
     # Лучшая модель: первая в таблице, отсортированной по PR-AUC на валидации
     table = pd.DataFrame(rows).sort_values("val_pr_auc", ascending=False).reset_index(drop=True)
@@ -178,7 +181,7 @@ def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) 
     # Калибровка: замораживаем обученную модель и на валидации учим пересчёт оценок в вероятности
     calibrated = CalibratedClassifierCV(FrozenEstimator(model), method=cfg["calibration"]["method"])
     calibrated.fit(X["val"], y["val"])
-    p_test_cal = calibrated.predict_proba(X["test"])[:, 1]
+    p_test_cal = np.clip(calibrated.predict_proba(X["test"])[:, 1], PROBA_MIN, PROBA_MAX)
     # Проверка калибровки: средняя вероятность должна быть близка к фактической доле оттока
     p_test_raw = model.predict_proba(X["test"])[:, 1]
     log(f"доля оттока на тесте: {y['test'].mean():.1%}")
@@ -214,6 +217,7 @@ def train_and_compare(orders: pd.DataFrame, cfg: dict, out_dir=None, log=print) 
             "features": FEATURE_COLUMNS,
             "y_test": y["test"],
             "p_test": p_test_cal,
+            "compare": compare,      # сырые прогнозы всех трёх моделей на тесте и их пороги
             "trained_at": datetime.now().isoformat(timespec="seconds"),
             "importance": importance,
         },

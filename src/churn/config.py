@@ -1,11 +1,13 @@
-# Загрузка настроек из config/default.yaml
+# Загрузка настроек из config/default.yaml и секретов из .env
 from __future__ import annotations
 
 from pathlib import Path
 
 import yaml
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]  # корень проекта (папка churn-vkusvill)
+load_dotenv(ROOT / ".env")  # читает секреты (ключ токенов, ключ GigaChat) из файла .env, если он есть
 DEFAULT_CONFIG = ROOT / "config" / "default.yaml"
 
 

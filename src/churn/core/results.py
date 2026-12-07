@@ -8,12 +8,9 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import confusion_matrix, precision_recall_curve, roc_curve
 
+from churn.core.recommend import rule_action
 from churn.core.scoring import RISK_ORDER
 from churn.core.train import evaluate, shap_explainer, shap_values
-
-# Порядок причин риска на графике, «другое» всегда последняя
-REASON_ORDER = ["давно не покупал", "снизил частоту", "снизил средний чек", "снизил сумму",
-                "редко покупает", "другое"]
 
 # Понятные названия признаков модели для вкладки «О модели»
 FEATURE_LABELS = {
@@ -85,12 +82,14 @@ def display_table(scored: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     # Таблица в том виде, как её видит аналитик: русские названия, проценты, целые числа
     w = cfg["active_window_days"]
     # Для низкого риска действие не предлагаем
-    action = scored["reason"].map(cfg["actions"]).where(scored["risk_group"] != "низкий", "—").fillna("")
+    action = scored["reason"].map(rule_action).where(scored["risk_group"] != "низкий", "—")
     out = pd.DataFrame({
         "ID клиента": scored["client_id"],
         "Вероятность оттока, %": (scored["churn_proba"] * 100).round(1),
         "Группа риска": scored["risk_group"].str.capitalize(),
         "Тип клиента": scored["client_type"].str.capitalize(),
+        "Округ": scored["district"],
+        "Основной канал": scored["channel_kind"].str.capitalize(),
         "Основной признак риска": scored["reason"].str.capitalize(),
         "Что сделать": action,
         "Дней с последней покупки": scored["days_since_last"].round().astype(int),
@@ -114,6 +113,54 @@ def summary_cube(scored: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     cube["proba_sum"] = cube["proba_sum"].round(3)
     cube["loss"] = cube["loss"].round(0)
     return cube
+
+
+# К какой группе относится признак на графике «что влияет на отток»
+FEATURE_GROUPS = {
+    "days_since_last": "давность", "mean_gap_days": "давность", "std_gap_days": "давность",
+    "recency_ratio": "давность", "tenure_days": "давность", "days_to_holiday": "давность",
+    "n_orders_total": "частота", "orders_per_month": "частота", "n_orders_recent": "частота",
+    "n_orders_prev": "частота", "orders_change": "частота", "activity_level": "частота",
+    "avg_check_recent": "чек и траты", "avg_check_prev": "чек и траты", "check_change": "чек и траты",
+    "total_amount": "чек и траты",
+    "share_delivery_recent": "поведение", "share_express_recent": "поведение",
+    "month_sin": "поведение", "month_cos": "поведение",
+}
+
+# Признаки для матрицы корреляций: колонка таблицы клиентов и подпись
+CORR_COLUMNS = [("days_since_last", "Дней с покупки"), ("n_orders_recent", "Покупок за 90 дн."),
+                ("avg_check_recent", "Средний чек"), ("sum_recent", "Сумма за 90 дн."),
+                ("share_delivery_recent", "Доля доставки"), ("churn_proba", "Вероятность оттока")]
+
+
+def importance_blocks(bundle: dict, top: int = 8) -> list:
+    # Важность признаков для главного экрана: название, доля, группа. Пусто, если модель обучена по старой схеме
+    items = (bundle.get("importance") or {}).get("items") or []
+    return [{"name": FEATURE_LABELS.get(r["feature"], r["feature"]), "share": round(float(r["share"]), 4),
+             "group": FEATURE_GROUPS.get(r["feature"], "поведение")} for r in items[:top]]
+
+
+def analysis(scored: pd.DataFrame) -> dict:
+    # Анализ клиентов запуска: средняя вероятность оттока по сегментам и корреляции признаков
+    def rows(col):
+        g = scored.groupby(col)["churn_proba"].agg(["size", "mean"]).reset_index()
+        return [{"label": str(r[col]), "count": int(r["size"]), "mean_p": round(float(r["mean"]), 4)} for _, r in g.iterrows()]
+
+    segments = []
+    ct = rows("client_type")
+    segments.append({"name": "Тип клиента", "rows": [{**r, "label": r["label"].capitalize()} for r in ct]})
+    ch = rows("channel_kind")
+    segments.append({"name": "Канал заказа", "rows": [{**r, "label": r["label"].capitalize()} for r in ch]})
+    dist = [r for r in rows("district") if r["label"] != "Не определён"]
+    if dist:
+        order = ["ЦАО", "САО", "СВАО", "ВАО", "ЮВАО", "ЮАО", "ЮЗАО", "ЗАО", "СЗАО", "Зеленоград", "Новая Москва"]
+        dist.sort(key=lambda r: order.index(r["label"]) if r["label"] in order else 99)
+        segments.append({"name": "Округ Москвы", "rows": dist})
+
+    cols = [(c, n) for c, n in CORR_COLUMNS if c in scored.columns]
+    corr = scored[[c for c, _ in cols]].astype(float).corr().fillna(0.0)
+    return {"segments": segments,
+            "corr": {"names": [n for _, n in cols], "values": corr.round(2).values.tolist()}}
 
 
 def filter_scored(scored: pd.DataFrame, client_type=None, risk_group=None, reason=None, q=None) -> pd.DataFrame:
@@ -156,7 +203,8 @@ def monthly_churn(orders: pd.DataFrame, cfg: dict, cutoff, months: int = 12) -> 
     w, h = cfg["active_window_days"], cfg["horizon_days"]
     ok = orders[orders["status"].isin(cfg["ok_statuses"])]
     dt, ids = ok["order_dt"], ok["client_id"]
-    starts = pd.date_range(dt.min() + pd.Timedelta(days=w), pd.Timestamp(cutoff) - pd.Timedelta(days=h), freq="MS")
+    # Даты без времени суток: иначе первое число последнего месяца (00:00) оказывалось позже границы и месяц терялся
+    starts = pd.date_range((dt.min() + pd.Timedelta(days=w)).normalize(), pd.Timestamp(cutoff).normalize() - pd.Timedelta(days=h), freq="MS")
     result = []
     for d in starts[-months:]:
         active = set(ids[(dt >= d - pd.Timedelta(days=w)) & (dt < d)])
@@ -171,16 +219,6 @@ def monthly_churn(orders: pd.DataFrame, cfg: dict, cutoff, months: int = 12) -> 
     return result
 
 
-def _pct(x: float) -> str:
-    # 0.494 -> «49,4%»
-    return f"{x * 100:.1f}%".replace(".", ",")
-
-
-def _num(x: float) -> str:
-    # 0.8123 -> «0,81»
-    return f"{x:.2f}".replace(".", ",")
-
-
 def _thin(df: pd.DataFrame, n: int = 100) -> pd.DataFrame:
     # Оставляем не больше n точек кривой, чтобы не гонять по сети тысячи значений
     if len(df) <= n:
@@ -188,56 +226,47 @@ def _thin(df: pd.DataFrame, n: int = 100) -> pd.DataFrame:
     return df.iloc[np.linspace(0, len(df) - 1, n).astype(int)]
 
 
+MODEL_TITLES = {"CatBoost": "CatBoost", "RandomForest": "Random Forest", "LogisticRegression": "Logistic Regression"}
+
+
 def model_quality(bundle: dict, cfg: dict) -> dict:
-    # Всё для вкладки «О модели». Метрики и графики считаются по сохранённым прогнозам на тесте
-    # при пороге «средний риск», поэтому при смене порога в конфиге переобучать модель не нужно
-    thr = cfg["risk"]["medium_threshold"]
-    y, p = np.asarray(bundle["y_test"]), np.asarray(bundle["p_test"])
-    m = evaluate(y, p, thr)
-    rows = [
-        {"metric": "Precision (точность)", "value": _pct(m["precision"]),
-         "meaning": f"Из клиентов, которых система относит к среднему и высокому риску, "
-                    f"реально уходят {m['precision']:.0%}"},
-        {"metric": "Recall (полнота)", "value": _pct(m["recall"]),
-         "meaning": f"Система находит {m['recall']:.0%} всех клиентов, которые действительно уходят; "
-                    f"остальных она пропускает"},
-        {"metric": "F1-score", "value": _num(m["f1"]),
-         "meaning": "Общий баланс точности и полноты по шкале от 0 до 1: чем ближе к 1, тем лучше"},
-        {"metric": "ROC-AUC", "value": _num(m["roc_auc"]),
-         "meaning": "Насколько хорошо модель отличает уходящих клиентов от остальных: "
-                    "0,5 — как случайный выбор, 1 — идеально"},
-        {"metric": "PR-AUC", "value": _num(m["pr_auc"]),
-         "meaning": f"Качество поиска уходящих клиентов, когда их мало. Если выбирать клиентов наугад, "
-                    f"получится {_num(m['churn_rate'])}, чем выше, тем лучше"},
-    ]
-    note = f"Показатели посчитаны для клиентов с вероятностью оттока от {thr:.0%} (средний и высокий риск)"
+    # Всё для вкладки «О модели». Три модели сравниваются на одной и той же тестовой части
+    # при пороге, который каждая из них получила на валидации (лучший F1). Прогнозы лежат в bundle,
+    # поэтому переобучать модель ради вкладки не нужно
+    y = np.asarray(bundle["y_test"])
+    used = bundle["name"]
+    models = []
+    for name, c in bundle["compare"].items():
+        p, thr = np.asarray(c["p"], dtype=float), float(c["thr"])
+        m = evaluate(y, p, thr)
+        tn, fp, fn, tp = confusion_matrix(y, p >= thr).ravel()
+        fpr, tpr, _ = roc_curve(y, p)
+        prec, rec, _ = precision_recall_curve(y, p)
+        models.append({
+            "key": name, "title": MODEL_TITLES.get(name, name), "used": name == used,
+            "metrics": {k: round(float(m[k]), 4) for k in ("pr_auc", "roc_auc", "precision", "recall", "f1")},
+            "confusion": {"tp": int(tp), "fp": int(fp), "fn": int(fn), "tn": int(tn), "threshold": round(thr, 4)},
+            "roc": _thin(pd.DataFrame({"x": fpr, "y": tpr})).round(4).to_dict("records"),
+            "pr": _thin(pd.DataFrame({"x": rec, "y": prec})).round(4).to_dict("records"),
+        })
+    models.sort(key=lambda r: (not r["used"], -r["metrics"]["pr_auc"]))
 
-    # Кривые качества
-    fpr, tpr, _ = roc_curve(y, p)
-    prec, rec, _ = precision_recall_curve(y, p)
-    roc = _thin(pd.DataFrame({"fpr": fpr, "tpr": tpr}))
-    pr = _thin(pd.DataFrame({"recall": rec, "precision": prec}))
-
-    # Матрица ошибок при пороге «средний риск»
-    tn, fp, fn, tp = confusion_matrix(y, p >= thr).ravel()
-
-    # Калибровка: по десяти группам клиентов сравниваем среднюю вероятность модели и фактическую долю ушедших
-    groups = pd.qcut(pd.Series(p).rank(method="first"), 10, labels=False)
-    calib = pd.DataFrame({"predicted": p, "actual": y}).groupby(groups.to_numpy()).mean().reset_index(drop=True)
+    # Калибровка рабочей модели: по десяти группам клиентов сравниваем среднюю вероятность и фактическую долю ушедших
+    p_cal = np.asarray(bundle["p_test"], dtype=float)
+    groups = pd.qcut(pd.Series(p_cal).rank(method="first"), 10, labels=False)
+    calib = pd.DataFrame({"predicted": p_cal, "actual": y}).groupby(groups.to_numpy()).mean().reset_index(drop=True)
+    brier = float(np.mean((p_cal - y) ** 2))
 
     importance = bundle.get("importance") or {"method": "", "items": [], "beeswarm": []}
-    top = [{"name": FEATURE_LABELS.get(r["feature"], r["feature"]), "share": r["share"]}
-           for r in importance["items"][:10]]
     swarm = [{"name": FEATURE_LABELS.get(s["feature"], s["feature"]), "points": s["points"]}
              for s in importance.get("beeswarm", [])]
     return {
-        "note": note,
-        "rows": rows,
-        "roc": roc.round(4).to_dict("records"),
-        "pr": pr.round(4).to_dict("records"),
-        "confusion": {"tp": int(tp), "fp": int(fp), "fn": int(fn), "tn": int(tn), "threshold": thr},
+        "models": models,
+        "test_size": int(len(y)),
+        "test_churned": int(y.sum()),
+        "churn_rate": round(float(y.mean()), 4),
         "calibration": calib.round(4).to_dict("records"),
-        "importance": {"method": importance["method"], "items": top},
+        "brier": round(brier, 4),
         "beeswarm": swarm,
     }
 
@@ -275,7 +304,13 @@ def explain_client(bundle: dict, client: pd.DataFrame, base: float) -> dict:
     # Если пересчёт получается слишком резким (SHAP и калибровка сильно расходятся), вклады не трогаем,
     # а разницу уносит строка «Остальные признаки»
     ratio = shift / total if abs(total) > 1e-6 else 0.0
-    scale = ratio if 0.25 <= ratio <= 4 else 1.0
+    # Нормальный пересчёт: SHAP и калибровка в одну сторону. SHAP у CatBoost считается в логарифмах шансов,
+    # поэтому отношение может быть далеко от единицы, и это не ошибка
+    if ratio >= 0.02:
+        scale = ratio
+    else:
+        # SHAP и калибровка расходятся: вклады ужимаем, чтобы ни один не выходил за пределы шкалы вероятности
+        scale = min(1.0, 0.5 / max(float(np.abs(raw).max()), 1e-9))
     contrib = raw * scale
 
     order = np.argsort(-np.abs(contrib))

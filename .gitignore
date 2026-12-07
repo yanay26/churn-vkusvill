@@ -3,6 +3,8 @@ __pycache__/
 .venv/
 .env
 .pytest_cache/
+.ipynb_checkpoints/
+.vscode/
 .DS_Store
 catboost_info/
 *.egg-info/
@@ -18,6 +20,3 @@ runs/*
 *.parquet
 *.xlsx
 *.db
-
-# справочники ИИ-ассистентов (ссылки на файлы окружения)
-.agents/
