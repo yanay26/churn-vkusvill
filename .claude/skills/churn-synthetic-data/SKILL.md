@@ -1,6 +1,6 @@
 ---
 name: churn-synthetic-data
-description: Как устроен генератор синтетических заказов churn-vkusvill (domain/synthetic.py) и какие параметры в config/default.yaml можно менять.
+description: "Как устроен генератор синтетических заказов churn-vkusvill (domain/synthetic.py) и какие параметры в config/default.yaml можно менять."
 ---
 
 # Синтетические данные
