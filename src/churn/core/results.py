@@ -349,5 +349,7 @@ def explain_client(bundle: dict, client: pd.DataFrame, base: float) -> dict:
     items = [{"name": f"{FEATURE_LABELS.get(features[i], features[i])}: {_fmt_value(float(x.iloc[0, i]))}",
               "delta": round(float(deltas[i]), 4)} for i in order]
     # Поправка калибровки: то, чего не хватает, чтобы сумма всех вкладов точно равнялась итогу
-    other = round(proba - base - sum(r["delta"] for r in items), 4)
-    return {"base": round(base, 4), "total": round(proba, 4), "items": items, "other": other}
+    # Итог округляем так же, как вероятность в таблице клиентов (до десятых доли процента), иначе в таблице и в карточке числа разойдутся на единицу
+    total = round(round(proba * 100, 1) / 100, 4)
+    other = round(total - base - sum(r["delta"] for r in items), 4)
+    return {"base": round(base, 4), "total": total, "items": items, "other": other}
