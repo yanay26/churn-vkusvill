@@ -8,7 +8,7 @@ import pandas as pd
 # Внутренние имена колонок. Названия в реальном файле задаются в config/default.yaml
 REQUIRED = ["client_id", "order_dt", "amount", "channel", "is_express", "status"]
 # Необязательные колонки: если есть в файле, система использует их для разрезов (округ Москвы)
-OPTIONAL = ["district"]
+OPTIONAL = ["district", "has_refund"]
 
 
 # Файл не подходит: нет нужных колонок, формат не поддерживается или нет строк
@@ -56,6 +56,8 @@ def validate_orders(df: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, dict]:
     out["channel"] = out["channel"].astype("string").str.strip().str.lower()
     out["status"] = out["status"].astype("string").str.strip().str.lower()
     out["client_id"] = out["client_id"].astype("string").str.strip()
+    if "has_refund" in out.columns:
+        out["has_refund"] = pd.to_numeric(out["has_refund"], errors="coerce").fillna(0).clip(0, 1).astype(int)
     if "district" in out.columns:
         out["district"] = out["district"].astype("string").str.strip().fillna("Не определён")
 

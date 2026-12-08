@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import math
 import json
 
 import numpy as np
@@ -11,29 +12,31 @@ from sklearn.metrics import confusion_matrix, precision_recall_curve, roc_curve
 from churn.core.recommend import rule_action
 from churn.core.scoring import RISK_ORDER
 from churn.core.train import evaluate, shap_explainer, shap_values
+from churn.domain.labels import client_horizon
 
 # Понятные названия признаков модели для вкладки «О модели»
 FEATURE_LABELS = {
     "n_orders_total": "Всего заказов",
-    "tenure_days": "Дней с первого заказа",
-    "days_since_last": "Дней с последнего заказа",
-    "orders_per_month": "Заказов в месяц за всё время",
-    "n_orders_recent": "Заказов за последние 90 дней",
-    "n_orders_prev": "Заказов за предыдущие 90 дней",
-    "orders_change": "Изменение частоты заказов",
-    "avg_check_recent": "Средний чек за 90 дней",
-    "avg_check_prev": "Средний чек за предыдущие 90 дней",
-    "check_change": "Изменение среднего чека",
-    "total_amount": "Общая сумма покупок",
-    "mean_gap_days": "Средний интервал между заказами",
-    "std_gap_days": "Разброс интервалов между заказами",
-    "recency_ratio": "Сколько обычных интервалов прошло без заказа",
-    "share_delivery_recent": "Доля доставки в заказах",
-    "share_express_recent": "Доля экспресса в заказах",
-    "activity_level": "Уровень активности",
-    "month_sin": "Сезонность (месяц)",
-    "month_cos": "Сезонность (месяц), вторая часть",
-    "days_to_holiday": "Дней до ближайшего праздника",
+    "tenure_days": "Стаж, дней",
+    "days_since_last": "Дней без заказа",
+    "orders_per_month": "Заказов в месяц",
+    "n_orders_recent": "Заказов за 90 дней",
+    "n_orders_prev": "Заказов ранее",
+    "orders_change": "Динамика частоты",
+    "avg_check_recent": "Чек за 90 дней",
+    "avg_check_prev": "Чек ранее",
+    "check_change": "Динамика чека",
+    "total_amount": "Сумма покупок",
+    "mean_gap_days": "Обычный интервал",
+    "std_gap_days": "Разброс интервалов",
+    "recency_ratio": "Пауза в интервалах",
+    "share_delivery_recent": "Доля доставки",
+    "share_express_recent": "Доля экспресса",
+    "share_return_recent": "Доля возвратов",
+    "activity_level": "Активность",
+    "month_sin": "Месяц года",
+    "month_cos": "Месяц года (2)",
+    "days_to_holiday": "Дней до праздника",
 }
 
 MONTHS_SHORT = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
@@ -78,6 +81,11 @@ def group_counts(scored: pd.DataFrame) -> dict:
     return {"total": total, "groups": groups}
 
 
+# Ожидаемая потеря выручки по клиенту за месяц: вероятность ухода, умноженная на его траты за месяц
+def monthly_loss(scored: pd.DataFrame, window: int) -> pd.Series:
+    return scored["churn_proba"] * scored["sum_recent"] * 30 / window
+
+
 def display_table(scored: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     # Таблица в том виде, как её видит аналитик: русские названия, проценты, целые числа
     w = cfg["active_window_days"]
@@ -105,8 +113,7 @@ def summary_cube(scored: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     # Сводка для экрана: по каждому сочетанию «тип клиента, группа риска, признак» число клиентов,
     # сумма вероятностей оттока и оценка потерь выручки за месяц (вероятность x траты клиента за месяц).
     # Из неё экран сам считает карточки и прогноз для любого типа клиента, не запрашивая сервер заново
-    monthly = scored["sum_recent"] * 30 / cfg["active_window_days"]
-    cube = (scored.assign(loss=scored["churn_proba"] * monthly)
+    cube = (scored.assign(loss=monthly_loss(scored, cfg["active_window_days"]))
             .groupby(["client_type", "risk_group", "reason"])
             .agg(clients=("churn_proba", "size"), proba_sum=("churn_proba", "sum"), loss=("loss", "sum"))
             .reset_index())
@@ -123,7 +130,7 @@ FEATURE_GROUPS = {
     "n_orders_prev": "частота", "orders_change": "частота", "activity_level": "частота",
     "avg_check_recent": "чек и траты", "avg_check_prev": "чек и траты", "check_change": "чек и траты",
     "total_amount": "чек и траты",
-    "share_delivery_recent": "поведение", "share_express_recent": "поведение",
+    "share_delivery_recent": "поведение", "share_express_recent": "поведение", "share_return_recent": "поведение",
     "month_sin": "поведение", "month_cos": "поведение",
 }
 
@@ -178,12 +185,13 @@ def filter_scored(scored: pd.DataFrame, client_type=None, risk_group=None, reaso
 
 
 def forecast_next_period(scored: pd.DataFrame, cfg: dict, cutoff) -> dict:
-    # Прогноз на ближайший период длиной horizon_days: ожидаемый отток = сумма вероятностей всех клиентов
+    # Прогноз: ожидаемый отток = сумма вероятностей всех клиентов. У каждого клиента свой срок (от horizon_days
+    # до horizon_max_days), поэтому период называем по дате среза, а конец показываем по самому короткому сроку
     h = cfg["horizon_days"]
     start = pd.Timestamp(cutoff)
     end = start + pd.Timedelta(days=h - 1)
-    # Если период начинается с 1-го числа, называем его месяцем, иначе просто «30 дней с даты»
-    label = f"{MONTHS_FULL[start.month - 1]} {start.year}" if start.day == 1 else f"{h} дней с {start:%d.%m.%Y}"
+    # Если период начинается с 1-го числа, называем его месяцем, иначе просто «от даты»
+    label = f"{MONTHS_FULL[start.month - 1]} {start.year}" if start.day == 1 else f"от {start:%d.%m.%Y}"
     total = len(scored)
     expected = float(scored["churn_proba"].sum())
     return {
@@ -198,23 +206,29 @@ def forecast_next_period(scored: pd.DataFrame, cfg: dict, cutoff) -> dict:
 
 def monthly_churn(orders: pd.DataFrame, cfg: dict, cutoff, months: int = 12) -> list:
     # Фактический отток по месяцам. На 1-е число каждого месяца берём активных клиентов
-    # (был заказ за последние active_window_days) и смотрим, кто не вернулся за horizon_days.
-    # Месяцы, у которых будущее ещё не наступило, не считаем
-    w, h = cfg["active_window_days"], cfg["horizon_days"]
-    ok = orders[orders["status"].isin(cfg["ok_statuses"])]
-    dt, ids = ok["order_dt"], ok["client_id"]
+    # (был заказ за последние active_window_days) и смотрим, кто не вернулся в течение своего личного срока
+    # (как в метке для обучения). Месяцы, у которых будущее ещё не наступило, не считаем
+    w, h_max = cfg["active_window_days"], cfg["horizon_max_days"]
+    ok = orders[orders["status"].isin(cfg["ok_statuses"])][["client_id", "order_dt"]]
+    dt = ok["order_dt"]
     # Даты без времени суток: иначе первое число последнего месяца (00:00) оказывалось позже границы и месяц терялся
-    starts = pd.date_range((dt.min() + pd.Timedelta(days=w)).normalize(), pd.Timestamp(cutoff).normalize() - pd.Timedelta(days=h), freq="MS")
+    starts = pd.date_range((dt.min() + pd.Timedelta(days=w)).normalize(), pd.Timestamp(cutoff).normalize() - pd.Timedelta(days=h_max), freq="MS")
     result = []
     for d in starts[-months:]:
-        active = set(ids[(dt >= d - pd.Timedelta(days=w)) & (dt < d)])
-        if not active:
+        # Обычный интервал клиента на дату d: среднее расстояние между его заказами = (последний - первый) / (число - 1)
+        past = ok[dt < d].groupby("client_id")["order_dt"].agg(["min", "max", "size"])
+        active = past[past["max"] >= d - pd.Timedelta(days=w)]
+        if active.empty:
             continue
-        came_back = set(ids[(dt >= d) & (dt < d + pd.Timedelta(days=h))])
+        span = (active["max"] - active["min"]).dt.total_seconds() / 86400
+        gap = (span / (active["size"] - 1).where(active["size"] > 1)).fillna(0.0)
+        limit = d + pd.to_timedelta(client_horizon(gap, cfg), unit="D")
+        first_after = ok[dt >= d].groupby("client_id")["order_dt"].min().reindex(active.index)
+        left = first_after.isna().to_numpy() | (first_after.to_numpy() >= limit.to_numpy())
         result.append({
             "label": f"{MONTHS_SHORT[d.month - 1]} {str(d.year)[2:]}",
             "clients": len(active),
-            "share": len(active - came_back) / len(active),
+            "share": float(left.mean()),
         })
     return result
 
@@ -280,6 +294,37 @@ def _fmt_value(x: float) -> str:
     return f"{x:.0f}" if abs(x - round(x)) < 0.005 or abs(x) >= 100 else f"{x:.2f}".replace(".", ",")
 
 
+def _logit(p: float) -> float:
+    p = min(max(p, 0.005), 0.995)
+    return math.log(p / (1 - p))
+
+
+def waterfall_steps(raw: np.ndarray, base: float, proba: float) -> np.ndarray:
+    # Вклад каждого признака в вероятность клиента, в долях (0.05 = 5 п.п.).
+    # SHAP считается до калибровки, поэтому его вклады нужно подогнать под итоговую вероятность. Идём по шкале
+    # шансов (логит), а не складываем проценты напрямую: тогда вероятность после любого шага остаётся
+    # между 0 и 100 %, а вклады не получаются огромными. Признаки добавляются от самого сильного к слабому.
+    # Если вклады взаимно гасятся и обычный пересчёт дал бы огромные значения, масштаб берётся по размеру сдвига,
+    # а недостающее забирает строка «Остальные признаки»
+    raw = np.asarray(raw, dtype=float)
+    shift = _logit(proba) - _logit(base)
+    total, size = float(raw.sum()), float(np.abs(raw).sum())
+    if size < 1e-12:
+        scale = 0.0
+    elif total * shift > 0 and abs(total) >= 0.5 * size:
+        scale = shift / total
+    else:
+        scale = abs(shift) / size
+    steps = raw * scale
+    deltas = np.zeros(len(raw))
+    z, p_prev = _logit(base), base
+    for i in np.argsort(-np.abs(steps)):
+        z += float(steps[i])
+        p = 1 / (1 + math.exp(-z))
+        deltas[i], p_prev = p - p_prev, p
+    return deltas
+
+
 def explain_client(bundle: dict, client: pd.DataFrame, base: float) -> dict:
     # Почему у клиента такой риск. SHAP считается на модели до калибровки, поэтому вклады пересчитываем
     # пропорционально так, чтобы сумма вкладов равнялась разнице между вероятностью клиента и средней
@@ -299,23 +344,10 @@ def explain_client(bundle: dict, client: pd.DataFrame, base: float) -> dict:
     raw = shap_values(_EXPLAINERS[key], x)[0]
 
     proba = float(client["churn_proba"].iloc[0])
-    shift = proba - base
-    total = raw.sum()
-    # Если пересчёт получается слишком резким (SHAP и калибровка сильно расходятся), вклады не трогаем,
-    # а разницу уносит строка «Остальные признаки»
-    ratio = shift / total if abs(total) > 1e-6 else 0.0
-    # Нормальный пересчёт: SHAP и калибровка в одну сторону. SHAP у CatBoost считается в логарифмах шансов,
-    # поэтому отношение может быть далеко от единицы, и это не ошибка
-    if ratio >= 0.02:
-        scale = ratio
-    else:
-        # SHAP и калибровка расходятся: вклады ужимаем, чтобы ни один не выходил за пределы шкалы вероятности
-        scale = min(1.0, 0.5 / max(float(np.abs(raw).max()), 1e-9))
-    contrib = raw * scale
-
-    order = np.argsort(-np.abs(contrib))
+    deltas = waterfall_steps(raw, base, proba)
+    order = np.argsort(-np.abs(deltas))
     items = [{"name": f"{FEATURE_LABELS.get(features[i], features[i])}: {_fmt_value(float(x.iloc[0, i]))}",
-              "delta": round(float(contrib[i]), 4)} for i in order]
+              "delta": round(float(deltas[i]), 4)} for i in order]
     # Поправка калибровки: то, чего не хватает, чтобы сумма всех вкладов точно равнялась итогу
-    other = round(shift - sum(r["delta"] for r in items), 4)
+    other = round(proba - base - sum(r["delta"] for r in items), 4)
     return {"base": round(base, 4), "total": round(proba, 4), "items": items, "other": other}

@@ -235,7 +235,7 @@ function renderResults() {
           ${kpi("users", "Активных клиентов в расчёте", fmtInt(agg.clients))}
           ${kpi("wallet", "Потеря выручки в месяц", fmtMoney(agg.loss))}
         </div>
-        <div class="card">${cardHead("trend", "Отток по месяцам и прогноз", "Доля активных клиентов, которые не вернулись в течение следующих 30 дней")}
+        <div class="card">${cardHead("trend", "Отток по месяцам и прогноз", "Доля активных клиентов, которые не вернулись в течение своего срока: 3 обычных интервала между заказами, но не меньше 21 и не больше 90 дней")}
           ${forecastChart(run.history, fc)}</div>
         <div class="card grow" id="segments"></div>
       </div>

@@ -22,6 +22,7 @@ FEATURE_COLUMNS = [
     "recency_ratio",          # сколько обычных интервалов уже прошло с последнего заказа
     "share_delivery_recent",  # доля доставки в недавнем окне
     "share_express_recent",   # доля экспресса в недавнем окне
+    "share_return_recent",    # доля заказов с возвратом товара в недавнем окне
     "activity_level",         # уровень активности: 0 низкий, 1 средний, 2 высокий
     "month_sin",              # сезонность: месяц среза
     "month_cos",
@@ -63,6 +64,7 @@ def build_features(orders: pd.DataFrame, cutoff, cfg: dict, only_active: bool = 
     ok["amt_recent"] = ok["amount"].where(recent, 0.0)
     ok["amt_prev"] = ok["amount"].where(prev, 0.0)
     ok["deliv_recent"] = (deliv & recent).astype(int)
+    ok["refund_recent"] = (ok["has_refund"] if "has_refund" in ok.columns else 0) * recent.astype(int)
     ok["express_recent"] = ((ok["is_express"] == 1) & recent).astype(int)
 
     g = ok.groupby("client_id")
@@ -78,6 +80,7 @@ def build_features(orders: pd.DataFrame, cutoff, cfg: dict, only_active: bool = 
             "sum_prev": g["amt_prev"].sum(),
             "deliv_recent": g["deliv_recent"].sum(),
             "express_recent": g["express_recent"].sum(),
+            "refund_recent": g["refund_recent"].sum(),
         }
     )
 
@@ -101,6 +104,7 @@ def build_features(orders: pd.DataFrame, cutoff, cfg: dict, only_active: bool = 
     f["recency_ratio"] = f["days_since_last"] / f["mean_gap_days"].clip(lower=1.0)
     f["share_delivery_recent"] = (f["deliv_recent"] / n_rec).fillna(0.0)
     f["share_express_recent"] = (f["express_recent"] / n_rec).fillna(0.0)
+    f["share_return_recent"] = (f["refund_recent"] / n_rec).fillna(0.0)
 
     # Уровень активности по числу заказов в недавнем окне (пороги в config/default.yaml)
     lv = cfg["activity_levels"]

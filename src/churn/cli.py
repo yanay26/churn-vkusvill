@@ -64,7 +64,7 @@ def main(argv=None) -> None:
 
     s = sub.add_parser("synth", help="создать синтетические заказы")
     s.add_argument("--out", default="data/synthetic_orders.csv")
-    s.add_argument("--clients", type=int, default=4000)
+    s.add_argument("--clients", type=int, default=None, help="сколько клиентов; по умолчанию из config/default.yaml")
 
     c = sub.add_parser("check", help="проверить файл заказов")
     c.add_argument("--data", required=True)
@@ -101,7 +101,7 @@ def main(argv=None) -> None:
         return
 
     if args.cmd == "synth":
-        df = generate_orders(n_clients=args.clients, seed=cfg["seed"], synth=cfg["synthetic"])
+        df = generate_orders(n_clients=args.clients or cfg["synthetic"]["clients"], seed=cfg["seed"], synth=cfg["synthetic"])
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(args.out, index=False)
         print(f"Заказов: {len(df)}, клиентов: {df['client_id'].nunique()} -> {args.out}")
@@ -124,9 +124,9 @@ def main(argv=None) -> None:
         if args.cutoff:
             cutoff = pd.Timestamp(args.cutoff)
         else:
-            cutoff = orders["order_dt"].max().normalize() - pd.Timedelta(days=cfg["horizon_days"])
+            cutoff = orders["order_dt"].max().normalize() - pd.Timedelta(days=cfg["horizon_max_days"])
         feats = build_features(orders, cutoff, cfg)
-        feats["churn"] = make_labels(orders, cutoff, cfg, feats.index).to_numpy()
+        feats["churn"] = make_labels(orders, cutoff, cfg, feats.index, feats["mean_gap_days"]).to_numpy()
         print(f"Дата среза: {cutoff.date()}")
         print(f"Активных клиентов: {len(feats)}, доля оттока: {feats['churn'].mean():.1%}")
         pd.set_option("display.width", 200)

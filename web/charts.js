@@ -112,7 +112,17 @@ function waterfall(items, base, prob) {
     const y = top + k * G, [a, b] = ends[k];
     const l = x(Math.min(a, b)), r = x(Math.max(a, b)), w = r - l, tip = Math.min(7, w);
     const col = it.pp >= 0 ? COLORS.высокий : COLORS.минус;
-    o += `<text x="${L - 12}" y="${y + H / 2 + 4}" font-size="14" text-anchor="end" fill="#333333">${esc(it.text)}</text>`;
+    // Длинное название переносим на две строки по пробелу ближе к середине, иначе оно уходит за левый край
+    let lines = [it.text];
+    if (it.text.length > 30) {
+      const mid = it.text.length / 2;
+      let cut = -1;
+      [...it.text].forEach((ch, i) => { if (ch === " " && (cut < 0 || Math.abs(i - mid) < Math.abs(cut - mid))) cut = i; });
+      if (cut > 0) lines = [it.text.slice(0, cut), it.text.slice(cut + 1)];
+    }
+    o += lines.length === 1
+      ? `<text x="${L - 12}" y="${y + H / 2 + 4}" font-size="14" text-anchor="end" fill="#333333">${esc(lines[0])}</text>`
+      : `<text font-size="13" text-anchor="end" fill="#333333"><tspan x="${L - 12}" y="${y + H / 2 - 3}">${esc(lines[0])}</tspan><tspan x="${L - 12}" y="${y + H / 2 + 11}">${esc(lines[1])}</tspan></text>`;
     if (w > 0.5) {
       o += `<rect x="${l}" y="${y}" width="${w}" height="${H}" rx="4" fill="${col}"/>`;
     } else {

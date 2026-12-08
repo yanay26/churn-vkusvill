@@ -21,7 +21,7 @@ def make_row(**kw):
 
 def data_for(reason, group="высокий"):
     return {"risk_group": group, "reason": reason, "total": 0.66, "base": 0.15, "other": 0.0,
-            "items": [{"name": "Сезонность (месяц): -0,50", "delta": 0.5}, {"name": "Дней с последнего заказа: 69,23", "delta": 0.3954},
+            "items": [{"name": "Месяц года: -0,50", "delta": 0.5}, {"name": "Дней без заказа: 69,23", "delta": 0.3954},
                       {"name": "Заказов в месяц за всё время: 5,52", "delta": -0.0385}]}
 
 
@@ -62,17 +62,17 @@ sig = signals(row, cfg)
 chosen = choose_actions(candidates(sig), "давно не покупал", 3)
 text = "\n".join(m["content"] for m in build_messages(data_for("давно не покупал"), cfg, facts_from_row(row, cfg), chosen, ex))
 assert "c000650" not in text and "69,23" in text and "Что видно по данным" in text
-assert "Сезонность" not in text.split("Что сильнее всего")[1].split("Выбранные")[0]      # календарные признаки не передаём
+assert "Месяц года" not in text.split("Что сильнее всего")[1].split("Выбранные")[0]      # календарные признаки не передаём
 assert "1. Напомнить о привычных товарах" in text and "2. Отправить короткий опрос" in text
 assert "тематическую подборку" not in text.split("Выбранные действия")[1]
 assert "личного контакта" in text and "Пример формата" in text and "Канал за последние 90 дней: доставка 75%" in text
 assert "не пиши, через сколько дней" in text and "не придумывай причины" in text.lower()
 
 # Клиент с одним заказом: признаки про интервал не уходят модели
-data_one = {**data_for("новый клиент"), "items": [{"name": "Сколько обычных интервалов прошло без заказа: 83,24", "delta": 0.19},
-                                                   {"name": "Дней с последнего заказа: 83,24", "delta": 0.39}]}
+data_one = {**data_for("новый клиент"), "items": [{"name": "Пауза в интервалах: 83,24", "delta": 0.19},
+                                                   {"name": "Дней без заказа: 83,24", "delta": 0.39}]}
 text1 = "\n".join(m["content"] for m in build_messages(data_one, cfg, facts_from_row(new, cfg), [6], "x", has_interval=False))
-assert "обычных интервалов прошло" not in text1 and "Дней с последнего заказа: значение 83,24" in text1 and "обычного интервала между заказами нет" in text1
+assert "Пауза в интервалах" not in text1 and "Дней без заказа: значение 83,24" in text1 and "обычного интервала между заказами нет" in text1
 
 # Ответ модели
 ok = recommend(data_for("давно не покупал"), cfg, row=row, provider=Fake('```json\n{"how": ["Отправить уведомление", "Короткий опрос"]}\n```'))

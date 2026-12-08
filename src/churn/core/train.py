@@ -25,9 +25,9 @@ from churn.domain.labels import make_labels
 
 def make_cutoffs(orders: pd.DataFrame, cfg: dict) -> list:
     # Даты среза с шагом cutoff_step_days.
-    # Первая дата: истории хватает на два окна. Последняя: данных хватает на горизонт вперёд
+    # Первая дата: истории хватает на два окна. Последняя: данных хватает на самый длинный личный срок вперёд
     first = orders["order_dt"].min().normalize() + pd.Timedelta(days=2 * cfg["active_window_days"])
-    last = orders["order_dt"].max().normalize() - pd.Timedelta(days=cfg["horizon_days"])
+    last = orders["order_dt"].max().normalize() - pd.Timedelta(days=cfg["horizon_max_days"])
     return list(pd.date_range(first, last, freq=f"{cfg['cutoff_step_days']}D"))
 
 
@@ -36,10 +36,12 @@ def split_cutoffs(cutoffs: list, cfg: dict) -> dict:
     # Даты, у которых окно оттока заходит в следующую выборку, убираем, чтобы не подсматривать вперёд
     if len(cutoffs) < 6:
         raise ValueError(f"Мало дат среза ({len(cutoffs)}): нужна история минимум на 6 месяцев сверх окон")
-    h = pd.Timedelta(days=cfg["horizon_days"])
-    test, val = cutoffs[-2:], cutoffs[-4:-2]
-    train = [c for c in cutoffs[:-4] if c + h <= val[0]]
-    val = [c for c in val if c + h <= test[0]]
+    h = pd.Timedelta(days=cfg["horizon_max_days"])
+    # Окно оттока клиента может быть длиной до h, поэтому в проверочную часть берём только даты,
+    # чьё окно целиком заканчивается до теста, а в обучение только те, чьё окно заканчивается до проверки
+    test = cutoffs[-2:]
+    val = [c for c in cutoffs[:-2] if c + h <= test[0]][-2:]
+    train = [c for c in cutoffs[:-2] if c + h <= val[0]]
     return {"train": train, "val": val, "test": test}
 
 
@@ -50,7 +52,7 @@ def build_dataset(orders: pd.DataFrame, cutoffs: list, cfg: dict) -> pd.DataFram
         f = build_features(orders, c, cfg)
         if f.empty:
             continue
-        f["churn"] = make_labels(orders, c, cfg, f.index).to_numpy()
+        f["churn"] = make_labels(orders, c, cfg, f.index, f["mean_gap_days"]).to_numpy()
         f["cutoff"] = c
         parts.append(f.reset_index())
     return pd.concat(parts, ignore_index=True)
